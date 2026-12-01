@@ -353,7 +353,7 @@ export default async function SessionsPage({ searchParams }: PageProps) {
           </thead>
           <tbody>
             {pageResultOk.rows.map((r) =>
-              <ExpandableSessionRow key={`${r.operator_name}:${r.session_id}`} row={r} />
+              <ExpandableSessionRow key={`${r.operator_name}:${r.session_id}:${r.visit ?? 0}`} row={r} />
             )}
             {pageResultOk.rows.length === 0 ? (
               <tr><td className="px-2 py-6 text-center text-sm text-slate-500" colSpan={12}>

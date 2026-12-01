@@ -91,9 +91,26 @@ export default async function OperatorEdit({ id, error, variant }: EditProps) {
           />
           <span className="text-xs text-slate-500">
             Per-MNO USSD-billing increment. Vodacom <span className="font-mono">20</span>,
-            Airtel / Tigo <span className="font-mono">30</span>.
+            Airtel <span className="font-mono">30</span>, Tigo (Yas) <span className="font-mono">60</span>.
             Leave blank for MNOs that bill per-leg / flat (Halotel).
             Billable units per session = <span className="font-mono">GREATEST(1, CEIL(duration / window))</span>.
+          </span>
+        </label>
+
+        <label className="flex flex-col gap-1 text-sm">
+          <span className="font-medium">Network session timeout (seconds)</span>
+          <input
+            type="number" name="network_timeout_secs"
+            min={1} max={600} placeholder="blank = unknown"
+            defaultValue={op.network_timeout_secs ?? ""}
+            className="rounded-md border border-slate-300 dark:border-slate-700 bg-transparent px-2 py-1.5 font-mono w-40"
+          />
+          <span className="text-xs text-slate-500">
+            How long this network waits for the subscriber&apos;s input before it ends the session.
+            A session the subscriber abandons is billed to its last leg plus this, never past the
+            gateway&apos;s own idle sweep. Blank: billed to the sweep time (the sweeper waits longer
+            than the network, so this over-counts slightly). Set it only once calibrated against the
+            MNO&apos;s invoice, then rebuild the unbilled days.
           </span>
         </label>
 

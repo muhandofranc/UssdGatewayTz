@@ -504,10 +504,19 @@ Use it when an owner disputes an invoice or wants the detail behind
 `operators.billable_window_secs`. A session counts one per started
 window: with Vodacom's 20s window, 0–20s = 1, 21–40s = 2, 41–60s = 3.
 The duration is rounded up to a whole second first, so 20.2s counts 2.
+A session's duration runs from its first to its last leg. The same
+session id more than 300s apart is two sessions (db/036). A session the
+subscriber abandoned on a network that sends no end notice (Tigo/Yas,
+Airtel) is ended by the gateway's idle sweeper, which logs a row
+(`handler_response_text = 'system_session_termination'`) at sweep time.
+If `operators.network_timeout_secs` is set, that row counts as ending
+the session at its previous leg + the network timeout (never later than
+the sweep); if it is empty, at the sweep time.
 A network with no window counts every session as 1.
 
 The windows as first configured: Vodacom 20s, Airtel 30s, Tigo 30s,
-Halotel none. An admin can change them on the dashboard's Operators
+Halotel none. Tigo (Yas) bills per 60 seconds: production
+runs 60, and db/037 sets it on new installs. An admin can change them on the dashboard's Operators
 page, so check the live values:
 
 ```sql
@@ -744,6 +753,58 @@ SELECT msisdn, session_id, operator_name AS network, shortcode,
 `legs = 1` with `CON` means the subscriber saw the first menu and
 never answered. `END` within a second or two means the application
 ended the session on its first reply.
+
+---
+
+### 5.7 Calibrate a network's session timeout against its invoice (Yas, Airtel)
+
+A subscriber who gets a menu and walks away is billed by the network
+from the start until **its own** session timeout. Vodacom and Halotel
+send a notice at that moment; Yas (Tigo) and Airtel send nothing, so
+the gateway's idle sweeper ends the session later, at its own idle
+threshold (Tigo 130s). Until a network's `network_timeout_secs` is set
+(dashboard › Operators), those sessions are billed up to the sweep,
+slightly more than the network charges. See db/036.
+
+The networks don't publish the timeout, so find it from an invoice:
+
+1. Get the network's unit total for one shortcode and one period
+   (e.g. Yas, `*147*03#`, November).
+2. Run [`calibrate_network_timeout.sql`](calibrate_network_timeout.sql)
+   on the **database host**, off-peak (it reads the whole period;
+   not 18:00–22:00 EAT). It is a single read-only `SELECT`: it changes
+   nothing and nothing of it is shown to clients.
+
+   ```bash
+   sudo -u postgres psql -d ussd_gateway_tz \
+        -v operator=tigo -v shortcode='*147*03#' \
+        -v from=2026-11-01 -v to=2026-11-30 \
+        -f calibrate_network_timeout.sql
+   ```
+
+   For Airtel: `-v operator=airtel` (its billing window, 30s, is used).
+3. It prints one row per candidate timeout:
+
+   | timeout_secs | sessions | abandoned_sessions | billable_units |
+   |---|---|---|---|
+   | *(empty)* | … | … | units under the current rule |
+   | 30 … 150 | … | … | units if the timeout were that |
+
+   Only `abandoned_sessions` (ended by the sweeper) change between rows.
+   The empty row equals the dashboard Summary once the period has been
+   rebuilt with db/036.
+4. Pick the timeout whose `billable_units` is closest to the invoice.
+   If two candidates bracket it, try values in between by editing the
+   `candidates` list in the file.
+5. Set it on the dashboard's **Operators** page (super admin; audited),
+   then rebuild the unbilled days:
+
+   ```sql
+   SELECT refresh_daily_session_summary('2026-11-01', '2026-11-30');
+   ```
+
+Don't set a timeout you have not calibrated: too low under-bills every
+abandoned session.
 
 ---
 

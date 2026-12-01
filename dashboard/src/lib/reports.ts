@@ -144,6 +144,47 @@ function selectsSessionsByLeg(f: ReportFilters): boolean {
  *  without pulling in a reused Vodacom session id from another day. */
 const SESSION_EDGE_PAD_SECS = 3600;
 
+/** MNOs reuse session ids (Vodacom: the same id hours apart). Within
+ *  one (session_id, operator), a gap longer than this between legs
+ *  starts a NEW session. Same rule as the billed rollup, db/036. */
+export const SESSION_REUSE_GAP_SECS = 300;
+
+/** handler_response_text of the row the gateway's idle sweeper logs
+ *  when it ends a session (logged at SWEEP time, later than the
+ *  network's own timeout). */
+export const SWEEPER_ROW_TEXT = "system_session_termination";
+
+/** FROM-clause source of legs carrying
+ *   * `visit`: 0 for a session id's first session, +1 at every gap
+ *     > SESSION_REUSE_GAP_SECS;
+ *   * `bill_ts`: the time the leg counts for billing -- its own ts,
+ *     except a sweeper row, which ends the session at the previous leg
+ *     + operators.network_timeout_secs when that is set (never later
+ *     than the sweep). Same rules as the billed rollup, db/036.
+ *  `whereSql` selects the legs (it may reference the table as `l`). */
+function legsWithVisit(whereSql: string): string {
+  return `(
+      SELECT lv.*,
+             SUM(lv.new_session) OVER (
+               PARTITION BY lv.session_id, lv.operator_name ORDER BY lv.ts
+               ROWS UNBOUNDED PRECEDING) AS visit
+        FROM (
+          SELECT l.*,
+                 CASE WHEN l.ts - LAG(l.ts) OVER lw
+                           > interval '${SESSION_REUSE_GAP_SECS} seconds'
+                      THEN 1 ELSE 0 END AS new_session,
+                 CASE WHEN l.handler_response_text = '${SWEEPER_ROW_TEXT}'
+                           AND ot.network_timeout_secs IS NOT NULL
+                      THEN LEAST(l.ts, LAG(l.ts) OVER lw
+                                       + make_interval(secs => ot.network_timeout_secs))
+                      ELSE l.ts END AS bill_ts
+            FROM (SELECT * FROM ussd_session_logs l${whereSql}) l
+            LEFT JOIN operators ot ON ot.id = l.operator_id
+          WINDOW lw AS (PARTITION BY l.session_id, l.operator_name ORDER BY l.ts)
+        ) lv
+    )`;
+}
+
 /**
  * WHERE clause for PER-SESSION aggregates (the /sessions rows and the
  * billable summary): the filters choose WHICH sessions, then every leg
@@ -274,10 +315,12 @@ export async function loadBillableSummary(
     WITH per_session AS (
       -- Duration rounded UP to a whole second (see loadSessionPage) so the
       -- summary totals match the per-row billable_units and Duration column.
-      SELECT operator_name, session_id,
-             CEIL(EXTRACT(EPOCH FROM (MAX(ts) - MIN(ts))))::float8 AS duration_secs
-        FROM ussd_session_logs l${where.sql}
-       GROUP BY operator_name, session_id
+      -- One row per session: a reused id is split into its separate
+      -- sessions (gap > SESSION_REUSE_GAP_SECS), as the rollup does.
+      SELECT operator_name, session_id, visit,
+             CEIL(EXTRACT(EPOCH FROM (MAX(bill_ts) - MIN(bill_ts))))::float8 AS duration_secs
+        FROM ${legsWithVisit(where.sql)} v
+       GROUP BY operator_name, session_id, visit
     ),
     per_op AS (
       SELECT
@@ -330,7 +373,8 @@ export async function loadBillableSummary(
 /* ----------------------------------------------------------------
  *  Per-session aggregation — one row per (session_id, operator).
  *
- *  duration_secs = MAX(ts) - MIN(ts) across the session's legs.
+ *  duration_secs = billed span across the session's legs (MAX - MIN of
+ *  bill_ts: a gateway sweeper row ends at the network timeout, db/036).
  *  A session with exactly one leg has duration_secs = 0.
  *  vodacom_billable_units = FLOOR(duration_secs / 20) + 1   (vodacom only)
  *
@@ -383,8 +427,9 @@ export async function loadLegsForSession(
   // easily blows the 30s DASHBOARD_PG_QUERY_TIMEOUT_MS on a busy
   // gateway.
   //
-  // We widen the bracket by a small buffer on both ends to catch
-  // late-arriving legs whose ts drifted past `last_ts` (e.g. an
+  // We widen the bracket by a small buffer (2 min) on both ends to catch
+  // late-arriving legs -- kept under SESSION_REUSE_GAP_SECS so a reused
+  // session id's OTHER session never shows up in this one's legs whose ts drifted past `last_ts` (e.g. an
   // async_outbound row that was still in flight when the parent
   // aggregation ran).
   const conds: string[] = [
@@ -401,11 +446,11 @@ export async function loadLegsForSession(
   }
   if (firstTs) {
     params.push(firstTs);
-    conds.push(`ts >= ($${params.length}::timestamptz - interval '5 minutes')`);
+    conds.push(`ts >= ($${params.length}::timestamptz - interval '2 minutes')`);
   }
   if (lastTs) {
     params.push(lastTs);
-    conds.push(`ts <= ($${params.length}::timestamptz + interval '5 minutes')`);
+    conds.push(`ts <= ($${params.length}::timestamptz + interval '2 minutes')`);
   }
   const r = await query<SessionLeg>(
     `SELECT id::text, ts::text, msisdn, direction,
@@ -423,6 +468,9 @@ export async function loadLegsForSession(
 export interface SessionRow {
   session_id: string;
   operator_name: string;
+  /** 0 for a session id's first session; 1, 2, … when the MNO reused
+   *  the id later (gap > SESSION_REUSE_GAP_SECS). bigint -> string. */
+  visit?: string | number;
   shortcode_code: string | null;
   msisdn: string | null;
   first_ts: string;
@@ -615,9 +663,10 @@ export async function loadSessionPage(
   // found" display fallback that the old query provided.
   const rowsSql = `
     WITH grouped AS (
-      SELECT DISTINCT ON (session_id, operator_name)
+      SELECT DISTINCT ON (session_id, operator_name, visit)
         session_id,
         operator_name,
+        visit,
         service_code,
         handler_response_action AS final_action,
         error_class             AS final_error_class,
@@ -625,29 +674,34 @@ export async function loadSessionPage(
         handler_response_text   AS final_response_text,
         MIN(ts) OVER w AS first_ts,
         MAX(ts) OVER w AS last_ts,
+        -- billed span: a sweeper row ends at the network timeout (db/036)
+        MIN(bill_ts) OVER w AS bill_first_ts,
+        MAX(bill_ts) OVER w AS bill_last_ts,
         COUNT(*) OVER w AS leg_count,
         FIRST_VALUE(shortcode_id) OVER (
-          PARTITION BY session_id, operator_name
+          PARTITION BY session_id, operator_name, visit
           ORDER BY (shortcode_id IS NULL), ts DESC
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS shortcode_id,
         FIRST_VALUE(msisdn) OVER (
-          PARTITION BY session_id, operator_name
+          PARTITION BY session_id, operator_name, visit
           ORDER BY (msisdn IS NULL), ts DESC
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS msisdn
-        FROM ussd_session_logs l${sessionWhere.sql}
-        WINDOW w AS (PARTITION BY session_id, operator_name)
-        ORDER BY session_id, operator_name, ts DESC NULLS LAST
+        -- A reused session id (gap > SESSION_REUSE_GAP_SECS) is one row
+        -- per session, not one 15-hour row (db/036).
+        FROM ${legsWithVisit(sessionWhere.sql)} v
+        WINDOW w AS (PARTITION BY session_id, operator_name, visit)
+        ORDER BY session_id, operator_name, visit, ts DESC NULLS LAST
     )
     SELECT
-      g.session_id, g.operator_name,
+      g.session_id, g.operator_name, g.visit::int AS visit,
       COALESCE(s.code, g.service_code) AS shortcode_code,
       g.msisdn,
       g.first_ts::text, g.last_ts::text,
       -- Sub-second precision, ::float8 so node-postgres delivers a
       -- real JS number rather than a NUMERIC-as-string.
-      EXTRACT(EPOCH FROM (g.last_ts - g.first_ts))::float8 AS duration_secs,
+      EXTRACT(EPOCH FROM (g.bill_last_ts - g.bill_first_ts))::float8 AS duration_secs,
       g.leg_count::int,
       g.final_action, g.final_error_class,
       g.final_ussd_string, g.final_response_text,
@@ -659,7 +713,7 @@ export async function loadSessionPage(
       -- bill 1). The Duration column shows the same CEIL'd whole seconds.
       CASE WHEN o.billable_window_secs IS NOT NULL
            THEN GREATEST(1, CEIL(
-             CEIL(EXTRACT(EPOCH FROM (g.last_ts - g.first_ts)))::float8
+             CEIL(EXTRACT(EPOCH FROM (g.bill_last_ts - g.bill_first_ts)))::float8
              / o.billable_window_secs::float8
            ))::int
            ELSE NULL
@@ -667,7 +721,7 @@ export async function loadSessionPage(
     FROM grouped g
     LEFT JOIN shortcodes s ON s.id = g.shortcode_id
     LEFT JOIN operators  o ON o.name = g.operator_name
-    ORDER BY g.last_ts DESC, g.session_id DESC
+    ORDER BY g.last_ts DESC, g.session_id DESC, g.visit DESC
     LIMIT ${ps} OFFSET ${offset}
   `;
   const rowsR = await reportQuery<SessionRow>(rowsSql, sessionWhere.params);

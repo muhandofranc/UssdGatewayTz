@@ -35,6 +35,7 @@ function bool(fd: FormData, k: string): boolean {
 function parseWrite(fd: FormData): { write?: OperatorWrite; error?: string } {
   const display_name = s(fd, "display_name");
   const windowStr = s(fd, "billable_window_secs");
+  const timeoutStr = s(fd, "network_timeout_secs");
   const active = bool(fd, "active");
 
   if (!display_name) return { error: "display_name required" };
@@ -52,7 +53,18 @@ function parseWrite(fd: FormData): { write?: OperatorWrite; error?: string } {
     billable_window_secs = n;
   }
 
-  return { write: { display_name, billable_window_secs, active } };
+  // Empty = unknown: an idle session the sweeper ends is billed to the
+  // sweep time (db/036). Set it once calibrated against an MNO invoice.
+  let network_timeout_secs: number | null = null;
+  if (timeoutStr && timeoutStr !== "null" && timeoutStr !== "0") {
+    const n = parseInt(timeoutStr, 10);
+    if (!Number.isFinite(n) || n < 1 || n > 600) {
+      return { error: "network_timeout_secs must be empty (unknown) or 1–600" };
+    }
+    network_timeout_secs = n;
+  }
+
+  return { write: { display_name, billable_window_secs, network_timeout_secs, active } };
 }
 
 export async function actionUpdateOperator(id: number, fd: FormData) {
@@ -71,6 +83,7 @@ export async function actionUpdateOperator(id: number, fd: FormData) {
       id,
       display_name: write.display_name,
       billable_window_secs: write.billable_window_secs,
+      network_timeout_secs: write.network_timeout_secs,
       active: write.active,
     },
   });

@@ -35,6 +35,7 @@ export default async function OperatorsPage() {
               <th className="px-2 py-2 text-xs font-medium">Name (routing key)</th>
               <th className="px-2 py-2 text-xs font-medium">Display</th>
               <th className="px-2 py-2 text-xs font-medium text-right">Billable window</th>
+              <th className="px-2 py-2 text-xs font-medium text-right">Network timeout</th>
               <th className="px-2 py-2 text-xs font-medium">Active</th>
               {canManage ? <th className="px-2 py-2 text-xs font-medium text-right">Actions</th> : null}
             </tr>
@@ -48,6 +49,11 @@ export default async function OperatorsPage() {
                   {r.billable_window_secs !== null
                     ? <span className="font-mono">{r.billable_window_secs}s</span>
                     : <span className="text-slate-500" title="MNO bills per leg, not per duration window">— (per-leg)</span>}
+                </td>
+                <td className="px-2 py-1.5 text-xs text-right tabular-nums">
+                  {r.network_timeout_secs !== null
+                    ? <span className="font-mono">{r.network_timeout_secs}s</span>
+                    : <span className="text-slate-500" title="Unknown: idle sessions are billed to the gateway's sweep time">—</span>}
                 </td>
                 <td className="px-2 py-1.5 text-xs">
                   {r.active

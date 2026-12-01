@@ -346,7 +346,7 @@ The owner email you provided gets a dashboard login. There they can:
 
 - See every leg / session attributed to their shortcode (real time).
 - Filter by date / MNO / msisdn / session_id / error class.
-- See **per-MNO billable session counts** (`CEIL(duration / window)` — Vodacom 20s, Airtel/Tigo 30s, Halotel per-leg) so they can reconcile against the MNO invoice.
+- See **per-MNO billable session counts** (`CEIL(duration / window)` — Vodacom 20s, Airtel 30s, Tigo/Yas 60s, Halotel per-leg) so they can reconcile against the MNO invoice.
 - Export filtered slices to CSV (queued; download link appears when ready).
 
 If you need a service account that can reach the dashboard API directly (e.g. to pull daily totals into your own BI), email ops.

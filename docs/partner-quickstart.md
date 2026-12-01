@@ -83,7 +83,7 @@ Both should return a valid `CON`/`END` reply in well under a second.
 ## Reports
 The owner email logs into the dashboard to see:
 - every leg / session for the shortcode
-- per-MNO **billable session counts** (`CEIL(duration / window)`: Vodacom 20s, Airtel/Tigo 30s) for invoice reconciliation
+- per-MNO **billable session counts** (`CEIL(duration / window)`: Vodacom 20s, Airtel 30s, Tigo/Yas 60s) for invoice reconciliation
 - queued CSV exports of any filtered slice
 
 ## Contacts
